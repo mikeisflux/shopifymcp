@@ -71,6 +71,24 @@ export interface Config {
   icfApiUrl: string;
   icfApiKey: string | undefined;
   icfApiSecret: string | undefined;
+
+  // ─── Extra Agent-API backends (ImpositionPDF, ComicBistro, LetterMyComic, …)
+  /** Every configured extra Agent-API backend; each registers its tools under its own prefix. */
+  agentBackends: AgentBackendConfig[];
+}
+
+/** One additional Agent-API site (same protocol as IndieCrowdfund). */
+export interface AgentBackendConfig {
+  /** Stable id for logs, e.g. "imppdf". */
+  id: string;
+  /** Tool-name prefix, ending in "_", e.g. "imppdf_". */
+  prefix: string;
+  /** Human label for error/log text, e.g. "ImpositionPDF". */
+  label: string;
+  /** Base URL, no trailing slash. */
+  url: string;
+  apiKey: string;
+  apiSecret: string;
 }
 
 export interface TrackingSyncConfig {
@@ -360,6 +378,33 @@ export function loadConfig(): Config {
     errors.push("  - ICF_API_URL must be a full https:// URL (default https://indiecrowdfund.com).");
   }
 
+  // ─── Extra Agent-API backends ──────────────────────────────────────────────
+  // Each known site reads <ENV>_API_URL / <ENV>_API_KEY / <ENV>_API_SECRET. A
+  // backend is enabled only when BOTH key and secret are set (url has a default);
+  // supplying just one is a config error. Lacking them is not fatal — the other
+  // tools keep working and that backend's tools just stay unregistered.
+  const KNOWN_BACKENDS: Array<{ env: string; id: string; prefix: string; label: string; defaultUrl: string }> = [
+    { env: "IMPPDF", id: "imppdf", prefix: "imppdf_", label: "ImpositionPDF", defaultUrl: "https://impositionpdf.com" },
+    { env: "COMICBISTRO", id: "comicbistro", prefix: "comicbistro_", label: "ComicBistro", defaultUrl: "https://comicbistro.com" },
+    { env: "LETTERMYCOMIC", id: "lettermycomic", prefix: "lettermycomic_", label: "LetterMyComic", defaultUrl: "https://lettermycomic.com" },
+  ];
+  const agentBackends: AgentBackendConfig[] = [];
+  for (const b of KNOWN_BACKENDS) {
+    const apiKey = optional(`${b.env}_API_KEY`);
+    const apiSecret = optional(`${b.env}_API_SECRET`);
+    const url = (optional(`${b.env}_API_URL`) ?? b.defaultUrl).replace(/\/+$/, "");
+    if (!apiKey && !apiSecret) continue;
+    if (!apiKey || !apiSecret) {
+      errors.push(`  - ${b.label} needs BOTH ${b.env}_API_KEY and ${b.env}_API_SECRET (or neither).`);
+      continue;
+    }
+    if (!/^https:\/\/.+/i.test(url)) {
+      errors.push(`  - ${b.env}_API_URL must be a full https:// URL (default ${b.defaultUrl}).`);
+      continue;
+    }
+    agentBackends.push({ id: b.id, prefix: b.prefix, label: b.label, url, apiKey, apiSecret });
+  }
+
   if (errors.length > 0) {
     throw new Error(
       `Invalid configuration. Fix the following environment variables:\n${errors.join("\n")}`,
@@ -398,5 +443,6 @@ export function loadConfig(): Config {
     icfApiUrl,
     icfApiKey,
     icfApiSecret,
+    agentBackends,
   };
 }

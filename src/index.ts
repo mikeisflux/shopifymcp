@@ -60,6 +60,7 @@ import { JobRunner } from "./job-runner.js";
 import { registerEbayNumberedTools } from "./tools/ebay-numbered.js";
 import { registerAuctionMachineTools } from "./tools/auction-machine.js";
 import { initIcf, registerIcfTools, icfConfigured } from "./tools/icf.js";
+import { initAgentBackends, registerAgentBackendTools } from "./tools/agent-backends.js";
 
 const SERVER_NAME = "shopify-admin-mcp";
 const SERVER_VERSION = "1.0.0";
@@ -300,6 +301,13 @@ function buildServer(config: Config, client: ShopifyClient, ebayClient: EbayClie
     registerIcfTools(server, config);
   }
 
+  // Extra Agent-API backends (ImpositionPDF, ComicBistro, LetterMyComic, …):
+  // same server-side confirm/agent:write guards as ICF, so also independent of
+  // the Shopify/eBay ENABLE_WRITES flag.
+  if (config.agentBackends.length > 0) {
+    registerAgentBackendTools(server, config);
+  }
+
   return server;
 }
 
@@ -347,6 +355,8 @@ function main(): void {
   // IndieCrowdfund Agent API: seed the icf_ tools from the bundled catalog now and
   // refresh from the live catalog + run the identity check in the background.
   initIcf(config);
+  // Extra Agent-API backends: seed + background refresh + identity check.
+  initAgentBackends(config);
 
   const app = express();
   app.use(express.json({ limit: "4mb" }));
