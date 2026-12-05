@@ -387,6 +387,9 @@ export function loadConfig(): Config {
     { env: "IMPPDF", id: "imppdf", prefix: "imppdf_", label: "ImpositionPDF", defaultUrl: "https://impositionpdf.com" },
     { env: "COMICBISTRO", id: "comicbistro", prefix: "comicbistro_", label: "ComicBistro", defaultUrl: "https://comicbistro.com" },
     { env: "LETTERMYCOMIC", id: "lettermycomic", prefix: "lettermycomic_", label: "LetterMyComic", defaultUrl: "https://lettermycomic.com" },
+    { env: "PRINTINGCOMICS", id: "printingcomics", prefix: "printingcomics_", label: "PrintingComics", defaultUrl: "https://printingcomics.com" },
+    { env: "FOREVERCOMICCON", id: "forevercomiccon", prefix: "forevercomiccon_", label: "ForeverComicCon", defaultUrl: "https://forevercomiccon.com" },
+    { env: "NSFWCOMIX", id: "nsfwcomix", prefix: "nsfwcomix_", label: "NSFWComix", defaultUrl: "https://nsfwcomix.com" },
   ];
   const agentBackends: AgentBackendConfig[] = [];
   for (const b of KNOWN_BACKENDS) {
