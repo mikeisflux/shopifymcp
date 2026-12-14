@@ -402,7 +402,11 @@ export class AuctionEngine {
     for (const [t, p] of Object.entries(perf)) {
       if (p.listed < 5) continue; // need signal
       const cur = this.store.floor(t, a.initialFloors[t] ?? 5);
-      const hardMin = a.hardMinFloors[t] ?? 1;
+      // Safety net for any cover type without an explicit hard-min: never let the
+      // adaptive logic cut a floor below half its initial (seed) floor. Without
+      // this an unconfigured type (metal/foil prints) collapsed toward $1, which
+      // sold premium physical prints at a loss.
+      const hardMin = a.hardMinFloors[t] ?? Math.max(1, (a.initialFloors[t] ?? 5) * 0.5);
       let next = cur;
       let reason = "hold";
       if (p.sellThrough >= 0.8 && p.avgSold > cur * 1.5) { next = Math.min(a.hardMaxFloor, Math.max(cur * 1.1, p.avgSold * 0.6)); reason = `strong: ${(p.sellThrough * 100).toFixed(0)}% sell-through, avg $${p.avgSold.toFixed(2)}`; }

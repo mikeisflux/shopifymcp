@@ -336,8 +336,12 @@ export function loadConfig(): Config {
     reviewIntervalMin: Number.parseInt(optional("AUTO_AUCTION_REVIEW_INTERVAL_MIN") ?? "1440", 10) || 1440,
     noSkuCheckIntervalMin: Number.parseInt(optional("AUTO_AUCTION_NOSKU_CHECK_INTERVAL_MIN") ?? "1440", 10) || 1440,
     durationDays: Number.parseInt(optional("AUTO_AUCTION_DURATION_DAYS") ?? "7", 10) || 7,
-    initialFloors: parseFloors("AUTO_AUCTION_FLOORS", { RM: 20, GITD: 30, M: 20, F: 15, REG: 5 }),
-    hardMinFloors: parseFloors("AUTO_AUCTION_HARD_MIN_FLOORS", { RM: 10, GITD: 15, M: 10, F: 7, REG: 3 }),
+    // Premium PHYSICAL prints (MP = metal print, FP = foil print, MTC) cost far
+    // more to make than a paper print, so they carry their own cost-protecting
+    // floors — the adaptive engine must never auto-drop them toward the paper
+    // minimum (that sold metal prints at ~$5). Override with real costs via env.
+    initialFloors: parseFloors("AUTO_AUCTION_FLOORS", { RM: 20, GITD: 30, M: 20, F: 15, REG: 5, MP: 30, FP: 30, MTC: 15, P: 5 }),
+    hardMinFloors: parseFloors("AUTO_AUCTION_HARD_MIN_FLOORS", { RM: 10, GITD: 15, M: 10, F: 7, REG: 3, MP: 20, FP: 20, MTC: 10, P: 3 }),
     hardMaxFloor: Number.parseInt(optional("AUTO_AUCTION_HARD_MAX_FLOOR") ?? "250", 10) || 250,
     anthropicApiKey: optional("AUTO_AUCTION_ANTHROPIC_API_KEY") ?? optional("ANTHROPIC_API_KEY"),
     autoApplyFloors: (optional("AUTO_AUCTION_AUTO_APPLY_FLOORS") ?? "true").toLowerCase() === "true",
