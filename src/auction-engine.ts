@@ -30,8 +30,19 @@ export function coverTypeOf(sku: string): string {
   const suffix = (m?.[1] ?? "").toUpperCase();
   return suffix || "REG";
 }
-const COVER_LABEL: Record<string, string> = { RM: "Raised Metal", GITD: "Glow in the Dark", M: "Metal", F: "Foil", REG: "Regular" };
+const COVER_LABEL: Record<string, string> = {
+  RM: "Raised Metal", GITD: "Glow in the Dark", M: "Metal", F: "Foil", REG: "Regular",
+  // Physical art prints — spelled out in full (buyers don't know "MP"/"FP"/"MTC").
+  MP: "Metal Print", FP: "Foil Print", MTC: "Metal Trading Card", P: "Art Print",
+};
 export const coverLabel = (t: string): string => COVER_LABEL[t] ?? t;
+/** Cover types that are physical art prints (not comic books) — listed in the Art Prints category. */
+const PRINT_COVERS = new Set(["MP", "FP", "MTC", "P"]);
+export const isPrintCover = (t: string): boolean => PRINT_COVERS.has(t);
+/** Title label; a suffix-less print (coverType "REG") reads as "Art Print", not "Regular". */
+const coverDisplayLabel = (t: string, isPrint: boolean): string => (isPrint && t === "REG" ? "Art Print" : coverLabel(t));
+/** eBay "Material" aspect for a print cover type. */
+const printMaterial = (t: string): string => (t === "MP" || t === "MTC" ? "Metal" : t === "FP" ? "Foil" : "Paper");
 
 /**
  * Cover stem for popularity grouping: strip the -ebaylive suffix and any trailing
@@ -84,7 +95,7 @@ const PRODUCTS_Q = /* GraphQL */ `
     }
   }`;
 
-interface Candidate { sku: string; title: string; series: string; vendor: string; artist: string; imageUrl: string; coverType: string; }
+interface Candidate { sku: string; title: string; series: string; vendor: string; artist: string; imageUrl: string; coverType: string; isPrint: boolean; }
 
 /** Shape of an eBay offer as returned by GET /sell/inventory/v1/offer?sku=. */
 interface RawOffer {
@@ -158,6 +169,8 @@ export class AuctionEngine {
     const out: Candidate[] = [];
     const seen = new Set<string>();
     for (const col of cols) {
+      // A "prints-*" collection (or a print cover type) lists in the Art Prints category.
+      const colIsPrint = /print/i.test(col.title);
       let after: string | null = null;
       // Cap paging per collection to keep a cycle bounded (80 × 100 = 8000, enough
       // for the ~4,716-item master collection; dedup across collections is cheap).
@@ -173,7 +186,8 @@ export class AuctionEngine {
           if (!sku || !img || seen.has(sku)) continue;
           seen.add(sku);
           const artist = (p.tags ?? []).find((t) => /\s/.test(t) && !/-books$/i.test(t) && t.toLowerCase() !== "ebaylive") ?? "";
-          out.push({ sku, title: p.title, series: deriveSeries(p.tags ?? [], col.title), vendor: p.vendor ?? "Divinity Comics", artist, imageUrl: cleanImage(img), coverType: coverTypeOf(sku) });
+          const ct = coverTypeOf(sku);
+          out.push({ sku, title: p.title, series: deriveSeries(p.tags ?? [], col.title), vendor: p.vendor ?? "Divinity Comics", artist, imageUrl: cleanImage(img), coverType: ct, isPrint: colIsPrint || isPrintCover(ct) });
         }
         if (!pc.products.pageInfo.hasNextPage) break;
         after = pc.products.pageInfo.endCursor;
@@ -184,7 +198,9 @@ export class AuctionEngine {
 
   private buildTitle(c: Candidate): string {
     const s = stripSuffix(c.sku);
-    const base = `${c.series} ${coverLabel(c.coverType)} Variant - ${c.vendor}`;
+    const label = coverDisplayLabel(c.coverType, c.isPrint);
+    // Prints read "<series> Metal Print - <vendor>"; comics keep the "Variant" wording.
+    const base = c.isPrint ? `${c.series} ${label} - ${c.vendor}` : `${c.series} ${label} Variant - ${c.vendor}`;
     const withArtist = c.artist ? `${base} (${c.artist}) [${s}]` : `${base} [${s}]`;
     if (withArtist.length <= 80) return withArtist;
     const noArtist = `${base} [${s}]`;
@@ -199,9 +215,19 @@ export class AuctionEngine {
     let image = c.imageUrl;
     try { image = await this.ebay.uploadHostedPicture(c.imageUrl, c.sku); } catch { /* fall back to raw */ }
 
+    // Prints are listed in the Art Prints category with art-print aspects/wording;
+    // comics keep the Comic Book category and aspects.
+    const aspects: Record<string, string[]> = c.isPrint
+      ? { "Series Title": [seriesLabel], Publisher: [c.vendor], Type: ["Art Print"], Theme: ["Comics"], Material: [printMaterial(c.coverType)], "Original/Licensed Reprint": ["Licensed Reprint"] }
+      : { "Series Title": [seriesLabel], Publisher: [c.vendor], Type: ["Comic Book"], Language: ["English"] };
+    const description = c.isPrint
+      ? `${title}. Published by ${c.vendor}. Brand new, mint condition — shipped rigid & protected.`
+      : `${title}. Published by ${c.vendor}. Brand new, unread, ungraded — shipped bagged & boarded.`;
+    const categoryId = c.isPrint ? d.artPrintsCategoryId : d.categoryId;
+
     await this.ebay.request("PUT", `/sell/inventory/v1/inventory_item/${encodeURIComponent(c.sku)}`, {
       body: {
-        product: { title, description: `${title}. Published by ${c.vendor}. Brand new, unread, ungraded — shipped bagged & boarded.`, imageUrls: [image], aspects: { "Series Title": [seriesLabel], Publisher: [c.vendor], Type: ["Comic Book"], Language: ["English"] } },
+        product: { title, description, imageUrls: [image], aspects },
         condition: "NEW",
         availability: { shipToLocationAvailability: { quantity: 1 } },
         packageWeightAndSize: { weight: { value: 0.5, unit: "POUND" }, packageType: "PACKAGE_THICK_ENVELOPE", dimensions: { length: 10, width: 7, height: 1, unit: "INCH" } },
@@ -209,7 +235,7 @@ export class AuctionEngine {
     });
     const offerRes = await this.ebay.request("POST", "/sell/inventory/v1/offer", {
       body: {
-        sku: c.sku, marketplaceId: this.config.ebayMarketplaceId, format: "AUCTION", categoryId: d.categoryId,
+        sku: c.sku, marketplaceId: this.config.ebayMarketplaceId, format: "AUCTION", categoryId,
         merchantLocationKey: d.locationKey, listingDuration: `DAYS_${this.config.auction.durationDays}`,
         listingPolicies: { fulfillmentPolicyId: d.fulfillmentPolicyId, paymentPolicyId: d.paymentPolicyId, returnPolicyId: d.returnPolicyId },
         pricingSummary: { auctionStartPrice: { value: startPrice.toFixed(2), currency: "USD" } },

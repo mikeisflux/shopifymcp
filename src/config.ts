@@ -130,6 +130,8 @@ export interface EbayListingDefaults {
   returnPolicyId?: string;
   /** Default leaf category (259104 = Comics & Graphic Novels). */
   categoryId?: string;
+  /** Leaf category for physical art prints (360 = Art > Art Prints). */
+  artPrintsCategoryId: string;
   /** Condition enum for inventory items (NEW = Brand New). */
   condition: string;
   /** Offer format (AUCTION | FIXED_PRICE). */
@@ -308,6 +310,7 @@ export function loadConfig(): Config {
     paymentPolicyId: optional("EBAY_PAYMENT_POLICY_ID") ?? "294948746015",
     returnPolicyId: optional("EBAY_RETURN_POLICY_ID") ?? "98247945015",
     categoryId: optional("EBAY_DEFAULT_CATEGORY_ID") ?? "259104",
+    artPrintsCategoryId: optional("EBAY_ART_PRINTS_CATEGORY_ID") ?? "360",
     condition: optional("EBAY_DEFAULT_CONDITION") ?? "NEW",
     format: optional("EBAY_DEFAULT_LISTING_FORMAT") ?? "AUCTION",
     listingDuration: optional("EBAY_DEFAULT_LISTING_DURATION") ?? "DAYS_7",
