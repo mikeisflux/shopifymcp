@@ -33,7 +33,7 @@ export function coverTypeOf(sku: string): string {
 const COVER_LABEL: Record<string, string> = {
   RM: "Raised Metal", GITD: "Glow in the Dark", M: "Metal", F: "Foil", REG: "Regular",
   // Physical art prints — spelled out in full (buyers don't know "MP"/"FP"/"MTC").
-  MP: "Metal Print", FP: "Foil Print", MTC: "Metal Trading Card", P: "Art Print",
+  MP: "Metal Art Print", FP: "Foil Art Print", MTC: "Metal Trading Card", P: "Art Print",
 };
 export const coverLabel = (t: string): string => COVER_LABEL[t] ?? t;
 /** Cover types that are physical art prints (not comic books) — listed in the Art Prints category. */
@@ -55,24 +55,41 @@ export function coverStem(sku: string): string {
   return (m?.[1] ?? s).toUpperCase();
 }
 
-/**
- * Human series name for a product. Prefers a product tag like "Dead-sexy-1-books"
- * (dashes = real word boundaries + casing) → "Dead Sexy #1"; falls back to the
- * collection slug ("book-deadsexy-1-ebaylive" → "Deadsexy #1"); else "Comic".
- */
-export function deriveSeries(tags: string[], collectionTitle: string): string {
-  const bookTag = (tags ?? []).find((t) => /-\d+-books$/i.test(t));
-  const src = bookTag
-    ? bookTag.replace(/-books$/i, "")
-    : collectionTitle.replace(/^(books?|prints?)-/i, "").replace(/-ebaylive$/i, "");
+/** Words kept lowercase inside a series name ("Surrender the Booty"). */
+const SMALL_WORDS = new Set(["the", "of", "and", "a", "an", "in", "to", "for"]);
+
+/** "star-whores-1" → "Star Whores #1" (dashes are the real word boundaries). "" if no words. */
+export function seriesFromSlug(src: string): string {
   const words: string[] = [];
   let num = "";
   for (const p of src.split("-").filter(Boolean)) {
     if (/^\d+$/.test(p)) num = p;
-    else words.push(p.charAt(0).toUpperCase() + p.slice(1));
+    else words.push(words.length && SMALL_WORDS.has(p.toLowerCase()) ? p.toLowerCase() : p.charAt(0).toUpperCase() + p.slice(1));
   }
   const name = words.join(" ").trim();
-  return name ? (num ? `${name} #${num}` : name) : "Comic";
+  return name ? (num ? `${name} #${num}` : name) : "";
+}
+
+/** A store series tag: "<slug>-<n>-books" (also -digitals / -merch / -prints on sibling products). */
+const SERIES_TAG = /^(.+)-(\d+)-(?:books?|prints?|digitals?|merch)$/i;
+
+/**
+ * Series name from what a product itself carries: a "Dead-sexy-1-books" tag
+ * → "Dead Sexy #1", else a specific collection slug ("book-deadsexy-1-ebaylive"
+ * → "Deadsexy #1"). Returns "" when neither exists (e.g. the master "EBAYLIVE"
+ * collection) — the engine then resolves it from the SKU prefix.
+ */
+export function deriveSeries(tags: string[], collectionTitle: string): string {
+  const bookTag = (tags ?? []).find((t) => /-\d+-books$/i.test(t));
+  if (bookTag) return seriesFromSlug(bookTag.replace(/-books$/i, ""));
+  const m = collectionTitle.match(/^(?:books?|prints?)-(.+)-ebaylive$/i);
+  return m ? seriesFromSlug(m[1] ?? "") : "";
+}
+
+/** Print size from the store product title ("DS2-04P Art 11x17 Metal Art Print" → "11x17"), or "". */
+export function printSize(productTitle: string): string {
+  const m = productTitle.match(/\b(\d{1,2})\s?x\s?(\d{1,2})\b/i);
+  return m ? `${m[1]}x${m[2]}` : "";
 }
 
 const cleanImage = (url: string): string => { const q = url.indexOf("?"); return q === -1 ? url : url.slice(0, q); };
@@ -84,6 +101,10 @@ const COLLECTIONS_Q = /* GraphQL */ `
       pageInfo { hasNextPage endCursor }
       nodes { id title }
     }
+  }`;
+const SERIES_TAG_Q = /* GraphQL */ `
+  query AuctionSeriesTag($q: String!) {
+    productVariants(first: 15, query: $q) { nodes { sku product { tags } } }
   }`;
 const PRODUCTS_Q = /* GraphQL */ `
   query AuctionProducts($id: ID!, $first: Int!, $after: String) {
@@ -164,10 +185,52 @@ export class AuctionEngine {
     return out;
   }
 
+  /** SKU prefix ("SW1") → series name, resolved once per process from the base store products' tags. */
+  private readonly seriesByPrefix = new Map<string, string>();
+
+  /**
+   * The -ebaylive products carry no series tag, but their store twins do
+   * ("SW1-17" → tag "star-whores-1-books"). Look one up by SKU prefix.
+   */
+  private async seriesForPrefix(prefix: string): Promise<string> {
+    if (!/^[A-Za-z]+\d+$/.test(prefix)) return "";
+    const hit = this.seriesByPrefix.get(prefix);
+    if (hit !== undefined) return hit;
+    const num = prefix.match(/(\d+)$/)?.[1] ?? "";
+    let series = "";
+    try {
+      const res: { data: { productVariants: { nodes: Array<{ sku: string | null; product: { tags: string[] } }> } } } =
+        await this.shopify.request(SERIES_TAG_Q, { q: `sku:${prefix}-* AND tag_not:ebaylive` });
+      outer: for (const v of res.data.productVariants.nodes) {
+        for (const t of v.product.tags ?? []) {
+          const m = t.match(SERIES_TAG);
+          if (m && m[2] === num) { series = seriesFromSlug(`${m[1]}-${m[2]}`); break outer; }
+        }
+      }
+    } catch (err) {
+      // Transient failure: don't cache, so the next cycle retries.
+      log.warn("auction_series_lookup_failed", { prefix, error: err instanceof Error ? err.message : String(err) });
+      return "";
+    }
+    this.seriesByPrefix.set(prefix, series);
+    return series;
+  }
+
+  /** Series name safe to print in a title/aspect: "" if unknown or it trips a blocked word. */
+  private titleSeries(c: Candidate): string {
+    const flat = c.series.toLowerCase();
+    return this.config.auction.titleBlockedWords.some((w) => flat.includes(w)) ? "" : c.series;
+  }
+
   private async gatherCandidates(): Promise<Candidate[]> {
-    const cols = await this.matchingCollections();
+    // Specific "book-*/prints-*" collections first, so a SKU that is also in the
+    // master collection gets its print flag + slug from the specific one.
+    const specific = (t: string): boolean => /^(books?|prints?)-/i.test(t);
+    const cols = (await this.matchingCollections()).sort((a, b) => Number(specific(b.title)) - Number(specific(a.title)));
     const out: Candidate[] = [];
     const seen = new Set<string>();
+    /** sku → true when the series came from the product's own tag (most trustworthy). */
+    const ownTagged = new Set<string>();
     for (const col of cols) {
       // A "prints-*" collection (or a print cover type) lists in the Art Prints category.
       const colIsPrint = /print/i.test(col.title);
@@ -187,11 +250,19 @@ export class AuctionEngine {
           seen.add(sku);
           const artist = (p.tags ?? []).find((t) => /\s/.test(t) && !/-books$/i.test(t) && t.toLowerCase() !== "ebaylive") ?? "";
           const ct = coverTypeOf(sku);
+          if ((p.tags ?? []).some((t) => /-\d+-books$/i.test(t))) ownTagged.add(sku);
           out.push({ sku, title: p.title, series: deriveSeries(p.tags ?? [], col.title), vendor: p.vendor ?? "Divinity Comics", artist, imageUrl: cleanImage(img), coverType: ct, isPrint: colIsPrint || isPrintCover(ct) });
         }
         if (!pc.products.pageInfo.hasNextPage) break;
         after = pc.products.pageInfo.endCursor;
       }
+    }
+    // Resolve the real series name by SKU prefix; the collection slug (run-together
+    // words, e.g. "Deadsexy") is only the fallback.
+    for (const c of out) {
+      if (ownTagged.has(c.sku)) continue;
+      const looked = await this.seriesForPrefix(stripSuffix(c.sku).split("-")[0] ?? "");
+      if (looked) c.series = looked;
     }
     return out;
   }
@@ -199,8 +270,15 @@ export class AuctionEngine {
   private buildTitle(c: Candidate): string {
     const s = stripSuffix(c.sku);
     const label = coverDisplayLabel(c.coverType, c.isPrint);
-    // Prints read "<series> Metal Print - <vendor>"; comics keep the "Variant" wording.
-    const base = c.isPrint ? `${c.series} ${label} - ${c.vendor}` : `${c.series} ${label} Variant - ${c.vendor}`;
+    const series = this.titleSeries(c);
+    let base: string;
+    if (c.isPrint) {
+      // "<series> 11x17 Metal Art Print - <vendor>"; no usable series → vendor-led generic title.
+      const what = [printSize(c.title), label].filter(Boolean).join(" ");
+      base = series ? `${series} ${what} - ${c.vendor}` : `${c.vendor} ${what} - Exclusive Cover Art`;
+    } else {
+      base = series ? `${series} ${label} Variant - ${c.vendor}` : `${c.vendor} ${label} Variant Cover Comic Book`;
+    }
     const withArtist = c.artist ? `${base} (${c.artist}) [${s}]` : `${base} [${s}]`;
     if (withArtist.length <= 80) return withArtist;
     const noArtist = `${base} [${s}]`;
@@ -209,7 +287,7 @@ export class AuctionEngine {
 
   /** Publish a single auction at the given start price. Returns {itemId, offerId}. */
   private async publishOne(c: Candidate, startPrice: number): Promise<{ itemId: string; offerId: string }> {
-    const seriesLabel = c.series;
+    const seriesLabel = this.titleSeries(c);
     const title = this.buildTitle(c);
     const d = this.config.ebayListing;
     let image = c.imageUrl;
@@ -218,8 +296,9 @@ export class AuctionEngine {
     // Prints are listed in the Art Prints category with art-print aspects/wording;
     // comics keep the Comic Book category and aspects.
     const aspects: Record<string, string[]> = c.isPrint
-      ? { "Series Title": [seriesLabel], Publisher: [c.vendor], Type: ["Art Print"], Theme: ["Comics"], Material: [printMaterial(c.coverType)], "Original/Licensed Reprint": ["Licensed Reprint"] }
-      : { "Series Title": [seriesLabel], Publisher: [c.vendor], Type: ["Comic Book"], Language: ["English"] };
+      ? { Publisher: [c.vendor], Type: [c.coverType === "MTC" ? "Trading Card" : "Print"], Theme: ["Comics"], Material: [printMaterial(c.coverType)] }
+      : { "Series Title": [seriesLabel || c.vendor], Publisher: [c.vendor], Type: ["Comic Book"], Language: ["English"] };
+    if (c.isPrint && seriesLabel) aspects["Series Title"] = [seriesLabel];
     const description = c.isPrint
       ? `${title}. Published by ${c.vendor}. Brand new, mint condition — shipped rigid & protected.`
       : `${title}. Published by ${c.vendor}. Brand new, unread, ungraded — shipped bagged & boarded.`;
