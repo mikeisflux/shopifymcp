@@ -154,7 +154,7 @@ export interface AuctionAutomationConfig {
   stateDir: string;
   /** Case-insensitive substring a collection title must contain to be auto-listed. */
   collectionMatch: string;
-  /** Lowercase substrings that keep a series name OUT of eBay titles/aspects (marketplace profanity rules). */
+  /** Lowercase substrings that keep a series name OUT of eBay titles/aspects. Empty (default) = every name allowed. */
   titleBlockedWords: string[];
   /** Max new auctions to publish per listing cycle. */
   batchSize: number;
@@ -335,7 +335,7 @@ export function loadConfig(): Config {
     enabled: (optional("AUTO_AUCTION_ENABLED") ?? "false").toLowerCase() === "true",
     stateDir: optional("AUTO_AUCTION_STATE_DIR") ?? "/data",
     collectionMatch: (optional("AUTO_AUCTION_COLLECTION_MATCH") ?? "ebaylive").toLowerCase(),
-    titleBlockedWords: (process.env.AUTO_AUCTION_TITLE_BLOCKED_WORDS ?? "whore,boobs").split(",").map((w) => w.trim().toLowerCase()).filter(Boolean),
+    titleBlockedWords: (process.env.AUTO_AUCTION_TITLE_BLOCKED_WORDS ?? "").split(",").map((w) => w.trim().toLowerCase()).filter(Boolean),
     batchSize: Number.parseInt(optional("AUTO_AUCTION_BATCH_SIZE") ?? "20", 10) || 20,
     listIntervalMin: Number.parseInt(optional("AUTO_AUCTION_LIST_INTERVAL_MIN") ?? "360", 10) || 360,
     ingestIntervalMin: Number.parseInt(optional("AUTO_AUCTION_INGEST_INTERVAL_MIN") ?? "120", 10) || 120,

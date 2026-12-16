@@ -285,8 +285,13 @@ export class AuctionEngine {
     return noArtist.length <= 80 ? noArtist : noArtist.slice(0, 80).trim();
   }
 
-  /** Publish a single auction at the given start price. Returns {itemId, offerId}. */
-  private async publishOne(c: Candidate, startPrice: number): Promise<{ itemId: string; offerId: string }> {
+  /**
+   * Publish a single auction at the given start price. Returns {itemId, offerId}.
+   * With `existingOfferId` (an unpublished/ended offer for this SKU) the item and
+   * that offer are rebuilt from current data first — a stored offer still carries
+   * the title, category and start price it was created with.
+   */
+  private async publishOne(c: Candidate, startPrice: number, existingOfferId?: string): Promise<{ itemId: string; offerId: string }> {
     const seriesLabel = this.titleSeries(c);
     const title = this.buildTitle(c);
     const d = this.config.ebayListing;
@@ -312,15 +317,22 @@ export class AuctionEngine {
         packageWeightAndSize: { weight: { value: 0.5, unit: "POUND" }, packageType: "PACKAGE_THICK_ENVELOPE", dimensions: { length: 10, width: 7, height: 1, unit: "INCH" } },
       },
     });
-    const offerRes = await this.ebay.request("POST", "/sell/inventory/v1/offer", {
-      body: {
-        sku: c.sku, marketplaceId: this.config.ebayMarketplaceId, format: "AUCTION", categoryId,
-        merchantLocationKey: d.locationKey, listingDuration: `DAYS_${this.config.auction.durationDays}`,
-        listingPolicies: { fulfillmentPolicyId: d.fulfillmentPolicyId, paymentPolicyId: d.paymentPolicyId, returnPolicyId: d.returnPolicyId },
-        pricingSummary: { auctionStartPrice: { value: startPrice.toFixed(2), currency: "USD" } },
-      },
-    });
-    const offerId = (offerRes.data as { offerId?: string }).offerId;
+    const offerBody = {
+      categoryId,
+      merchantLocationKey: d.locationKey, listingDuration: `DAYS_${this.config.auction.durationDays}`,
+      listingPolicies: { fulfillmentPolicyId: d.fulfillmentPolicyId, paymentPolicyId: d.paymentPolicyId, returnPolicyId: d.returnPolicyId },
+      pricingSummary: { auctionStartPrice: { value: startPrice.toFixed(2), currency: "USD" } },
+    };
+    let offerId = existingOfferId;
+    if (offerId) {
+      // Full replace of the stored offer (category + start price), then publish it.
+      await this.ebay.request("PUT", `/sell/inventory/v1/offer/${encodeURIComponent(offerId)}`, { body: offerBody });
+    } else {
+      const offerRes = await this.ebay.request("POST", "/sell/inventory/v1/offer", {
+        body: { sku: c.sku, marketplaceId: this.config.ebayMarketplaceId, format: "AUCTION", ...offerBody },
+      });
+      offerId = (offerRes.data as { offerId?: string }).offerId;
+    }
     if (!offerId) throw new Error("no offerId");
     const pub = await this.ebay.request("POST", `/sell/inventory/v1/offer/${encodeURIComponent(offerId)}/publish`, {});
     return { itemId: (pub.data as { listingId?: string }).listingId ?? "", offerId };
@@ -384,20 +396,14 @@ export class AuctionEngine {
             }
             continue;
           }
-          // Offer exists but isn't live (unpublished / ended) — PUBLISH it. The
-          // offer is already built, so one call lists it. This is the backlog the
-          // engine used to skip (seeing "an offer exists" and assuming it was live).
+          // Offer exists but isn't live (unpublished / ended) — refresh it and
+          // publish. The item title/aspects, the offer's category and its start
+          // price are all rebuilt at the CURRENT floor; republishing the stored
+          // offer as-is would relist at whatever price/category it had before.
           if (isAuction && off.offerId) {
-            // Unpublished offers often sit at shipToLocationAvailability quantity 0,
-            // which eBay rejects for auctions (25760). Ensure stock before publishing.
-            await this.ebay.request("POST", "/sell/inventory/v1/bulk_update_price_quantity", {
-              body: { requests: [{ sku: c.sku, shipToLocationAvailability: { quantity: 1 } }] },
-            }).catch(() => null);
-            const pub = await this.ebay.request("POST", `/sell/inventory/v1/offer/${encodeURIComponent(off.offerId)}/publish`, {});
-            const itemId = (pub.data as { listingId?: string }).listingId ?? off.listing?.listingId ?? "";
-            const price = Number(off.pricingSummary?.auctionStartPrice?.value) || startPrice;
-            this.store.addActive({ sku: c.sku, itemId, offerId: off.offerId, coverType: c.coverType, startPrice: price, listedAtMs: now, endsAtMs: now + this.config.auction.durationDays * DAY_MS });
-            listed.push({ sku: c.sku, itemId, startPrice: price });
+            const { itemId } = await this.publishOne(c, startPrice, off.offerId);
+            this.store.addActive({ sku: c.sku, itemId: itemId || off.listing?.listingId || "", offerId: off.offerId, coverType: c.coverType, startPrice, listedAtMs: now, endsAtMs: now + this.config.auction.durationDays * DAY_MS });
+            listed.push({ sku: c.sku, itemId, startPrice });
             relisted++;
             await sleep(150);
             continue;
