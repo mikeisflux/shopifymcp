@@ -4,10 +4,12 @@
  *  listBatch()        — Phase 1/2: find collections matching the "ebay live" title,
  *                       pick top-performing SKUs that aren't currently live, and
  *                       publish a batch of auctions at the adaptive per-cover-type floor.
- *  ingestSales()      — Phase 2/3: pull sold orders from eBay, mark auctions sold,
- *                       and reap closed auctions into history.
- *  reviewAndAdapt()   — Phase 3/4: recompute per-cover-type performance, adapt the
- *                       floors within hard bounds, and (optionally) run an LLM review.
+ *  ingestSales()      — Phase 2/3: pull sold orders from eBay, match each to the
+ *                       LISTING it belongs to, and reap closed auctions into history.
+ *  reviewAndAdapt()   — Phase 3/4: judge each cover type on recent auctions run AT
+ *                       its current floor, move the floor one step within hard
+ *                       bounds, undo a move that earned less, and (optionally)
+ *                       run an LLM review.
  *  report()           — performance snapshot + current floors + recommendations.
  *
  * Runs entirely on the server; no Claude chat required.
@@ -21,6 +23,11 @@ import { buildPopularity, type Popularity } from "./popularity.js";
 import { log } from "./logger.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** After the engine undoes a floor change, it leaves that floor alone this long. */
+const HOLD_AFTER_UNDO_DAYS = 28;
+/** A floor change is undone when it earns this fraction (or less) of what the old price earned per listing. */
+const TRIAL_KEEP_RATIO = 0.95;
+const round2 = (n: number): number => Math.round(n * 100) / 100;
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** Cover-type code from a SKU, e.g. "DS1-15RM-ebaylive" -> "RM"; base "DS1-15" -> "REG". */
@@ -126,6 +133,22 @@ interface RawOffer {
   listing?: { listingId?: string; listingStatus?: string };
 }
 
+/** One sold line item from an eBay order, tied to the listing it was bought from. */
+interface SoldLine { itemId: string; sku: string; price: number; atMs: number; }
+
+interface Perf { listed: number; sold: number; sellThrough: number; avgSold: number; score: number; }
+
+function summarize(rows: Iterable<ClosedAuction>): Perf {
+  let listed = 0, sold = 0, sum = 0;
+  for (const h of rows) {
+    listed++;
+    if (h.sold && h.soldPrice != null) { sold++; sum += h.soldPrice; }
+  }
+  const sellThrough = listed ? sold / listed : 0;
+  const avgSold = sold ? sum / sold : 0;
+  return { listed, sold, sellThrough, avgSold, score: sellThrough * avgSold };
+}
+
 export class AuctionEngine {
   constructor(
     private readonly config: Config,
@@ -150,22 +173,35 @@ export class AuctionEngine {
     }
   }
 
-  /** Per-cover-type performance from closed history. */
-  performance(): Record<string, { listed: number; sold: number; sellThrough: number; avgSold: number; score: number }> {
-    const byType: Record<string, { listed: number; sold: number; sum: number }> = {};
+  /**
+   * Per-cover-type performance over auctions closed in the trailing window
+   * (config.perfWindowDays). All-time totals hide what a price change did.
+   */
+  performance(windowDays = this.config.auction.perfWindowDays): Record<string, Perf> {
+    const since = this.nowMs() - windowDays * DAY_MS;
+    const byType: Record<string, ClosedAuction[]> = {};
     for (const h of this.store.get().history) {
-      const t = h.coverType;
-      byType[t] ??= { listed: 0, sold: 0, sum: 0 };
-      byType[t].listed++;
-      if (h.sold && h.soldPrice != null) { byType[t].sold++; byType[t].sum += h.soldPrice; }
+      if (h.closedAtMs < since) continue;
+      (byType[h.coverType] ??= []).push(h);
     }
-    const out: Record<string, { listed: number; sold: number; sellThrough: number; avgSold: number; score: number }> = {};
-    for (const [t, s] of Object.entries(byType)) {
-      const sellThrough = s.listed ? s.sold / s.listed : 0;
-      const avgSold = s.sold ? s.sum / s.sold : 0;
-      out[t] = { listed: s.listed, sold: s.sold, sellThrough, avgSold, score: sellThrough * avgSold };
-    }
+    const out: Record<string, Perf> = {};
+    for (const [t, rows] of Object.entries(byType)) out[t] = summarize(rows);
     return out;
+  }
+
+  /**
+   * Results for one cover type at ONE price: recent closed auctions whose start
+   * price was within 4% of `floor`. This is what a floor decision is judged on,
+   * so results from an older price never count for or against the current one.
+   * The band must stay narrower than one floor step (10%), or the price just
+   * left would still count as "this price".
+   */
+  private cohortAt(coverType: string, floor: number, now: number): Perf {
+    const since = now - this.config.auction.perfWindowDays * DAY_MS;
+    const tol = Math.max(0.25, floor * 0.04);
+    const rows = this.store.get().history.filter((h) =>
+      h.coverType === coverType && h.closedAtMs >= since && Math.abs(h.startPrice - floor) <= tol);
+    return summarize(rows);
   }
 
   private async matchingCollections(): Promise<Array<{ id: string; title: string }>> {
@@ -451,27 +487,134 @@ export class AuctionEngine {
     return { scanned, adopted, alreadyActive, noLiveOffer, failed };
   }
 
-  /** Phase 2/3: pull recent sold orders, mark sold, reap closed auctions. */
-  async ingestSales(sinceDays = 30): Promise<{ soldMatched: number; closed: ClosedAuction[] }> {
-    const now = this.nowMs();
-    const since = new Date(now - sinceDays * DAY_MS).toISOString();
-    const soldBySku = new Map<string, number>();
+  /**
+   * Sold line items from eBay orders created since `sinceMs`. With `strict`, any
+   * failed page returns null (callers that DELETE on missing data must not act on
+   * a partial list); otherwise a failure just ends the scan with what was read.
+   */
+  private async fetchSoldLines(sinceMs: number, maxPages: number, strict: boolean): Promise<SoldLine[] | null> {
+    const since = new Date(sinceMs).toISOString();
+    const out: SoldLine[] = [];
     let offset = 0;
-    for (let page = 0; page < 20; page++) {
-      const res = await this.ebay.request("GET", "/sell/fulfillment/v1/order", { query: { filter: `creationdate:[${since}..]`, limit: 200, offset } }).catch(() => null);
-      const orders = (res?.data as { orders?: Array<{ lineItems?: Array<{ sku?: string; lineItemCost?: { value?: string } }> }>; total?: number } | undefined)?.orders ?? [];
-      for (const o of orders) for (const li of o.lineItems ?? []) {
-        if (li.sku && li.lineItemCost?.value) soldBySku.set(li.sku, Number(li.lineItemCost.value));
+    for (let page = 0; page < maxPages; page++) {
+      let data: { orders?: Array<{ creationDate?: string; lineItems?: Array<{ sku?: string; legacyItemId?: string; lineItemCost?: { value?: string } }> }> } | undefined;
+      try {
+        const res = await this.ebay.request("GET", "/sell/fulfillment/v1/order", { query: { filter: `creationdate:[${since}..]`, limit: 200, offset } });
+        data = res.data as typeof data;
+      } catch (err) {
+        log.warn("auction_orders_fetch_failed", { page, error: err instanceof Error ? err.message : String(err) });
+        if (strict) return null;
+        break;
+      }
+      const orders = data?.orders ?? [];
+      for (const o of orders) {
+        const atMs = o.creationDate ? Date.parse(o.creationDate) : 0;
+        for (const li of o.lineItems ?? []) {
+          const price = Number(li.lineItemCost?.value);
+          if (!li.sku || !Number.isFinite(price)) continue;
+          out.push({ itemId: li.legacyItemId ?? "", sku: li.sku, price, atMs: Number.isFinite(atMs) ? atMs : 0 });
+        }
       }
       if (orders.length < 200) break;
       offset += 200;
     }
+    return out;
+  }
+
+  /** Phase 2/3: pull recent sold orders, mark the matching LISTINGS sold, reap closed auctions. */
+  async ingestSales(sinceDays = 30): Promise<{ soldMatched: number; lateSales: number; closed: ClosedAuction[] }> {
+    const now = this.nowMs();
+    await this.repairHistoryOnce();
+    const sinceMs = now - sinceDays * DAY_MS;
+    const lines = (await this.fetchSoldLines(sinceMs, 20, false)) ?? [];
+    const priceByItem = new Map<string, number>();
+    const bySku = new Map<string, SoldLine[]>();
+    for (const l of lines) {
+      if (l.itemId) priceByItem.set(l.itemId, l.price);
+      const arr = bySku.get(l.sku);
+      if (arr) arr.push(l); else bySku.set(l.sku, [l]);
+    }
+    // A sale belongs to the listing it was bought from. Matching on SKU alone
+    // counted one old order against every later relist of that SKU, forever.
+    const soldPriceFor = (a: ActiveAuction): number | undefined => {
+      if (a.itemId) return priceByItem.get(a.itemId);
+      // No listing id on record: only an order placed after tracking began counts.
+      return bySku.get(a.sku)?.find((l) => l.atMs >= a.listedAtMs)?.price;
+    };
     let matched = 0;
-    for (const sku of soldBySku.keys()) if (this.store.get().active[sku]) matched++;
-    const closed = this.store.reapClosed(now, soldBySku);
+    for (const a of Object.values(this.store.get().active)) if (soldPriceFor(a) !== undefined) matched++;
+    const closed = this.store.reapClosed(now, soldPriceFor);
+    const lateSales = this.store.markLateSales(priceByItem, sinceMs);
     this.store.setMeta({ lastIngestAtMs: now });
-    log.info("auction_ingest_sales", { soldSkus: soldBySku.size, matched, closed: closed.length });
-    return { soldMatched: matched, closed };
+    log.info("auction_ingest_sales", { soldLines: lines.length, matched, lateSales, closed: closed.length });
+    return { soldMatched: matched, lateSales, closed };
+  }
+
+  /** Run repairHistory() the first time only (retries each ingest until it succeeds). */
+  private async repairHistoryOnce(): Promise<void> {
+    if (this.store.get().meta.historyRepair) return;
+    try { await this.repairHistory(); }
+    catch (err) { log.error("auction_history_repair_failed", { error: err instanceof Error ? err.message : String(err) }); }
+  }
+
+  /**
+   * One-time cleanup of the sales history. Until sales were matched by listing
+   * id, every ingest re-recorded old orders as fresh sales, so history holds
+   * many "sold" rows no order backs. Rebuild it against eBay's own orders:
+   *   - one row per listing (later repeats dropped);
+   *   - a sold row inside the order lookback survives only if an order exists for
+   *     that listing, and takes that order's real price;
+   *   - rows older than the lookback can't be checked and are kept as-is.
+   * The state file is copied aside first; nothing is rewritten without order data.
+   */
+  async repairHistory(): Promise<{ before: number; after: number; dropped: number; repriced: number; lookbackDays: number } | null> {
+    const now = this.nowMs();
+    let lines: SoldLine[] | null = null;
+    let lookbackDays = 0;
+    for (const days of [89, 30]) {
+      lines = await this.fetchSoldLines(now - days * DAY_MS, 100, true);
+      if (lines) { lookbackDays = days; break; }
+    }
+    if (!lines || !lines.length) { log.warn("auction_history_repair_skipped", { reason: "no order data from eBay" }); return null; }
+    const sinceMs = now - lookbackDays * DAY_MS;
+    const priceByItem = new Map<string, number>();
+    const ordersBySku = new Map<string, number>();
+    for (const l of lines) {
+      if (l.itemId) priceByItem.set(l.itemId, l.price);
+      ordersBySku.set(l.sku, (ordersBySku.get(l.sku) ?? 0) + 1);
+    }
+    const history = this.store.get().history;
+    const seen = new Set<string>();
+    const usedBySku = new Map<string, number>();
+    const kept: ClosedAuction[] = [];
+    let repriced = 0;
+    for (const h of history) {
+      if (h.itemId) {
+        const key = `${h.sold ? "s" : "u"}:${h.itemId}`;
+        if (seen.has(key)) continue; // the same listing recorded again
+        seen.add(key);
+      }
+      if (!h.sold || h.closedAtMs < sinceMs) { kept.push(h); continue; }
+      if (h.itemId) {
+        const real = priceByItem.get(h.itemId);
+        if (real === undefined) continue; // no order for this listing: it never sold
+        if (real !== h.soldPrice) { repriced++; kept.push({ ...h, soldPrice: real }); } else kept.push(h);
+        continue;
+      }
+      // No listing id: allow at most as many sold rows as the SKU has real orders.
+      const used = usedBySku.get(h.sku) ?? 0;
+      if (used >= (ordersBySku.get(h.sku) ?? 0)) continue;
+      usedBySku.set(h.sku, used + 1);
+      kept.push(h);
+    }
+    const result = { before: history.length, after: kept.length, dropped: history.length - kept.length, repriced, lookbackDays };
+    if (result.dropped || repriced) {
+      if (!this.store.backup(`pre-repair-${now}`)) { log.warn("auction_history_repair_skipped", { reason: "could not back up state file" }); return null; }
+      this.store.replaceHistory(kept);
+    }
+    this.store.setMeta({ historyRepair: { atMs: now, ...result } });
+    log.info("auction_history_repair", result);
+    return result;
   }
 
   /**
@@ -502,30 +645,65 @@ export class AuctionEngine {
     return { findings };
   }
 
-  /** Phase 3: adapt floors from performance; Phase 4: optional LLM review. */
+  /**
+   * Phase 3: adapt floors; Phase 4: optional LLM review.
+   *
+   * Each cover type is judged only on recent auctions that ran AT its current
+   * floor, and only once enough of them have closed (config.minSample). So after
+   * any change the engine waits for results at the new price before moving again.
+   *   - sells nearly everything (>=90%)  -> raise one step to test a higher price
+   *   - sells under 30%                  -> lower one step, never below the hard min
+   *   - the last change earned less per listing than the price before it
+   *                                      -> undo it and leave that floor alone for a while
+   * "Earned per listing" = sell-through x average sold price.
+   */
   async reviewAndAdapt(apply = this.config.auction.autoApplyFloors): Promise<{ changes: Array<{ coverType: string; from: number; to: number; reason: string }>; review: string | null }> {
     const now = this.nowMs();
     // Refresh the blended popularity model so the next list cycle orders by it.
     await this.refreshPopularity();
     const perf = this.performance();
     const a = this.config.auction;
+    const st = this.store.get();
     const changes: Array<{ coverType: string; from: number; to: number; reason: string }> = [];
-    for (const [t, p] of Object.entries(perf)) {
-      if (p.listed < 5) continue; // need signal
+    for (const t of new Set([...Object.keys(st.floors), ...Object.keys(perf)])) {
       const cur = this.store.floor(t, a.initialFloors[t] ?? 5);
       // Safety net for any cover type without an explicit hard-min: never let the
-      // adaptive logic cut a floor below half its initial (seed) floor. Without
-      // this an unconfigured type (metal/foil prints) collapsed toward $1, which
-      // sold premium physical prints at a loss.
+      // adaptive logic cut a floor below half its initial (seed) floor.
       const hardMin = a.hardMinFloors[t] ?? Math.max(1, (a.initialFloors[t] ?? 5) * 0.5);
+      const clamp = (n: number): number => round2(Math.min(a.hardMaxFloor, Math.max(hardMin, n)));
+      const c = this.cohortAt(t, cur, now);
+      if (c.listed < a.minSample) continue; // not enough results at this price yet
+      const step = Math.max(0.5, cur * 0.1);
+      const pct = `${(c.sellThrough * 100).toFixed(0)}%`;
+      const trial = st.trials[t];
       let next = cur;
       let reason = "hold";
-      if (p.sellThrough >= 0.8 && p.avgSold > cur * 1.5) { next = Math.min(a.hardMaxFloor, Math.max(cur * 1.1, p.avgSold * 0.6)); reason = `strong: ${(p.sellThrough * 100).toFixed(0)}% sell-through, avg $${p.avgSold.toFixed(2)}`; }
-      else if (p.sellThrough < 0.3) { next = Math.max(hardMin, cur * 0.9); reason = `weak: ${(p.sellThrough * 100).toFixed(0)}% sell-through`; }
-      next = Math.round(next * 100) / 100;
-      if (Math.abs(next - cur) >= 0.5) {
+      let opts: { trial?: { prevFloor: number; prevScore: number; atMs: number }; holdUntilMs?: number } = {};
+      if (trial && trial.prevFloor !== cur && c.score < trial.prevScore * TRIAL_KEEP_RATIO) {
+        next = clamp(trial.prevFloor);
+        reason = `undo: $${cur.toFixed(2)} earned $${c.score.toFixed(2)}/listing vs $${trial.prevScore.toFixed(2)} at $${trial.prevFloor.toFixed(2)}`;
+        opts = { holdUntilMs: now + HOLD_AFTER_UNDO_DAYS * DAY_MS };
+      } else {
+        if (trial && apply) this.store.clearTrial(t); // the last change held up
+        const newTrial = { prevFloor: cur, prevScore: c.score, atMs: now };
+        if (now < (st.holdUntil[t] ?? 0)) reason = "hold: recently undone";
+        else if (a.probeUp && c.sellThrough >= 0.9) {
+          next = clamp(Math.max(cur + step, c.avgSold > cur * 1.5 ? c.avgSold * 0.6 : 0));
+          reason = `strong: ${pct} of ${c.listed} sold at $${cur.toFixed(2)}, avg $${c.avgSold.toFixed(2)}`;
+          opts = { trial: newTrial };
+        } else if (!a.probeUp && c.sellThrough >= 0.8 && c.avgSold > cur * 1.5) {
+          next = clamp(Math.max(cur * 1.1, c.avgSold * 0.6));
+          reason = `strong: ${pct} sell-through, avg $${c.avgSold.toFixed(2)}`;
+          opts = { trial: newTrial };
+        } else if (c.sellThrough < 0.3) {
+          next = clamp(cur - step);
+          reason = `weak: ${pct} of ${c.listed} sold at $${cur.toFixed(2)}`;
+          opts = { trial: newTrial };
+        }
+      }
+      if (Math.abs(next - cur) >= 0.25) {
         changes.push({ coverType: t, from: cur, to: next, reason });
-        if (apply) this.store.setFloor(t, next);
+        if (apply) this.store.applyFloor(t, next, opts);
       }
     }
     let review: string | null = null;
@@ -536,20 +714,37 @@ export class AuctionEngine {
   }
 
   /** Phase 4: narrative strategy review via the Anthropic API (optional). */
-  private async llmReview(perf: Record<string, { listed: number; sold: number; sellThrough: number; avgSold: number; score: number }>, changes: Array<{ coverType: string; from: number; to: number; reason: string }>): Promise<string> {
+  private async llmReview(perf: Record<string, Perf>, changes: Array<{ coverType: string; from: number; to: number; reason: string }>): Promise<string> {
     const body = {
       model: "claude-sonnet-5",
-      max_tokens: 700,
-      messages: [{ role: "user", content: `You are the pricing strategist for an automated eBay comic-auction system. Per cover-type performance (closed auctions):\n${JSON.stringify(perf, null, 2)}\nCurrent floors: ${JSON.stringify(this.store.get().floors)}\nProposed floor changes this cycle: ${JSON.stringify(changes)}\n\nIn 5 concise bullets: what's selling best, what's underperforming, whether the proposed floor moves look right, and one concrete experiment to try next. Be specific and numeric.` }],
+      // Thinking is on by default and is paid for out of max_tokens; a small cap
+      // was spent entirely on thinking and came back with no text at all.
+      max_tokens: 16000,
+      messages: [{ role: "user", content: `You are the pricing strategist for an automated eBay comic-auction system. Per cover-type performance (auctions closed in the last ${this.config.auction.perfWindowDays} days):\n${JSON.stringify(perf, null, 2)}\nCurrent floors, with results at exactly that price:\n${JSON.stringify(this.learningSnapshot(), null, 2)}\nProposed floor changes this cycle: ${JSON.stringify(changes)}\n\nIn 5 concise bullets: what's selling best, what's underperforming, whether the proposed floor moves look right, and one concrete experiment to try next. Be specific and numeric.` }],
     };
     const res = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: { "content-type": "application/json", "x-api-key": this.config.auction.anthropicApiKey!, "anthropic-version": "2023-06-01" },
       body: JSON.stringify(body),
     });
-    const json = (await res.json()) as { content?: Array<{ text?: string }>; error?: { message?: string } };
+    const json = (await res.json()) as { content?: Array<{ type?: string; text?: string }>; stop_reason?: string; error?: { message?: string } };
     if (json.error) throw new Error(json.error.message ?? "anthropic error");
-    return (json.content ?? []).map((b) => b.text ?? "").join("\n").trim();
+    // The reply mixes thinking and text blocks; only text blocks are the answer.
+    const text = (json.content ?? []).filter((b) => b.type === "text").map((b) => b.text ?? "").join("\n").trim();
+    if (!text) throw new Error(`no text in reply (stop_reason: ${json.stop_reason ?? "unknown"})`);
+    return text;
+  }
+
+  /** Per cover type: the floor, how auctions at that exact price have done, and any change under evaluation. */
+  private learningSnapshot(): Record<string, { floor: number; atThisPrice: Perf; needed: number; trial: { prevFloor: number; prevScore: number; atMs: number } | null; holdUntil: string | null }> {
+    const now = this.nowMs();
+    const st = this.store.get();
+    const out: Record<string, { floor: number; atThisPrice: Perf; needed: number; trial: { prevFloor: number; prevScore: number; atMs: number } | null; holdUntil: string | null }> = {};
+    for (const [t, floor] of Object.entries(st.floors)) {
+      const hold = st.holdUntil[t] ?? 0;
+      out[t] = { floor, atThisPrice: this.cohortAt(t, floor, now), needed: this.config.auction.minSample, trial: st.trials[t] ?? null, holdUntil: hold > now ? new Date(hold).toISOString() : null };
+    }
+    return out;
   }
 
   report() {
@@ -559,7 +754,10 @@ export class AuctionEngine {
       activeCount: Object.keys(s.active).length,
       historyCount: s.history.length,
       floors: s.floors,
+      performanceWindowDays: this.config.auction.perfWindowDays,
       performance: this.performance(),
+      learning: this.learningSnapshot(),
+      historyRepair: s.meta.historyRepair ? { ...s.meta.historyRepair, at: new Date(s.meta.historyRepair.atMs).toISOString() } : null,
       lastListAt: s.meta.lastListAtMs ? new Date(s.meta.lastListAtMs).toISOString() : null,
       lastIngestAt: s.meta.lastIngestAtMs ? new Date(s.meta.lastIngestAtMs).toISOString() : null,
       lastReviewAt: s.meta.lastReviewAtMs ? new Date(s.meta.lastReviewAtMs).toISOString() : null,

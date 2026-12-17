@@ -176,6 +176,12 @@ export interface AuctionAutomationConfig {
   anthropicApiKey: string | undefined;
   /** When true, the engine applies its own adaptive floor changes; when false it only recommends. */
   autoApplyFloors: boolean;
+  /** Only auctions closed within this many days count toward performance and floor decisions. */
+  perfWindowDays: number;
+  /** Closed auctions needed AT the current floor before the engine will move that floor. */
+  minSample: number;
+  /** When true, a type that sells almost everything at its floor gets its floor raised a step to test a higher price. */
+  probeUp: boolean;
 }
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
@@ -351,6 +357,9 @@ export function loadConfig(): Config {
     hardMaxFloor: Number.parseInt(optional("AUTO_AUCTION_HARD_MAX_FLOOR") ?? "250", 10) || 250,
     anthropicApiKey: optional("AUTO_AUCTION_ANTHROPIC_API_KEY") ?? optional("ANTHROPIC_API_KEY"),
     autoApplyFloors: (optional("AUTO_AUCTION_AUTO_APPLY_FLOORS") ?? "true").toLowerCase() === "true",
+    perfWindowDays: Number.parseInt(optional("AUTO_AUCTION_PERF_WINDOW_DAYS") ?? "30", 10) || 30,
+    minSample: Number.parseInt(optional("AUTO_AUCTION_MIN_SAMPLE") ?? "12", 10) || 12,
+    probeUp: (optional("AUTO_AUCTION_PROBE_UP") ?? "true").toLowerCase() === "true",
   };
 
   const trackingSync: TrackingSyncConfig = {

@@ -11,7 +11,7 @@
  *  - meta         : last-run timestamps + the latest strategy review
  */
 
-import { mkdirSync, readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, renameSync, existsSync, copyFileSync } from "node:fs";
 import { join } from "node:path";
 import { log } from "./logger.js";
 
@@ -31,10 +31,24 @@ export interface ClosedAuction extends ActiveAuction {
   closedAtMs: number;
 }
 
+/**
+ * A floor change the engine is still evaluating: what the floor was before, and
+ * how much each listing earned at that old price (sell-through × avg sold).
+ */
+export interface FloorTrial {
+  prevFloor: number;
+  prevScore: number;
+  atMs: number;
+}
+
 export interface AuctionState {
   active: Record<string, ActiveAuction>;
   history: ClosedAuction[];
   floors: Record<string, number>;
+  /** Per cover type: the floor change currently under evaluation. */
+  trials: Record<string, FloorTrial>;
+  /** Per cover type: no further automatic floor change before this time. */
+  holdUntil: Record<string, number>;
   meta: {
     lastListAtMs: number;
     lastIngestAtMs: number;
@@ -43,6 +57,8 @@ export interface AuctionState {
     seededFloors: boolean;
     lastNoSkuCheckAtMs?: number;
     noSkuFindings?: Array<{ orderId: string; buyer: string | null; title: string; total: string | null }>;
+    /** One-time cleanup of sold records that no eBay order backs (see AuctionEngine.repairHistory). */
+    historyRepair?: { atMs: number; before: number; after: number; dropped: number; repriced: number; lookbackDays: number };
   };
 }
 
@@ -50,6 +66,8 @@ const EMPTY: AuctionState = {
   active: {},
   history: [],
   floors: {},
+  trials: {},
+  holdUntil: {},
   meta: { lastListAtMs: 0, lastIngestAtMs: 0, lastReviewAtMs: 0, lastReview: null, seededFloors: false },
 };
 
@@ -71,6 +89,8 @@ export class AuctionStore {
           active: parsed.active ?? {},
           history: parsed.history ?? [],
           floors: parsed.floors ?? {},
+          trials: parsed.trials ?? {},
+          holdUntil: parsed.holdUntil ?? {},
           meta: { ...EMPTY.meta, ...(parsed.meta ?? {}) },
         };
       }
@@ -103,8 +123,24 @@ export class AuctionStore {
   floor(coverType: string, fallback: number): number {
     return this.state.floors[coverType] ?? fallback;
   }
+  /** Manual floor override: also drops any trial/hold so the engine re-learns from this price. */
   setFloor(coverType: string, value: number): void {
     this.state.floors[coverType] = value;
+    delete this.state.trials[coverType];
+    delete this.state.holdUntil[coverType];
+    this.save();
+  }
+  /** Engine floor change: records what it is being compared against, and/or a hold. */
+  applyFloor(coverType: string, value: number, opts: { trial?: FloorTrial; holdUntilMs?: number } = {}): void {
+    this.state.floors[coverType] = value;
+    if (opts.trial) this.state.trials[coverType] = opts.trial; else delete this.state.trials[coverType];
+    if (opts.holdUntilMs) this.state.holdUntil[coverType] = opts.holdUntilMs; else delete this.state.holdUntil[coverType];
+    this.save();
+  }
+  /** A trial that passed: keep the floor, stop comparing against the old price. */
+  clearTrial(coverType: string): void {
+    if (!(coverType in this.state.trials)) return;
+    delete this.state.trials[coverType];
     this.save();
   }
 
@@ -120,13 +156,15 @@ export class AuctionStore {
   }
 
   /**
-   * Move auctions whose window has closed into history. Sold info comes from
-   * ingestSales (which calls markSold before this runs). Returns the newly closed.
+   * Move finished auctions into history. `soldPriceFor` says whether THIS listing
+   * sold (the caller matches orders to the listing id — a SKU-only match would
+   * re-count an older order for the same SKU against every relist). An auction
+   * with no sale closes as unsold once its window has ended.
    */
-  reapClosed(nowMs: number, soldBySku: Map<string, number>): ClosedAuction[] {
+  reapClosed(nowMs: number, soldPriceFor: (a: ActiveAuction) => number | undefined): ClosedAuction[] {
     const closed: ClosedAuction[] = [];
     for (const [sku, a] of Object.entries(this.state.active)) {
-      const soldPrice = soldBySku.get(sku);
+      const soldPrice = soldPriceFor(a);
       const ended = a.endsAtMs <= nowMs;
       if (soldPrice !== undefined || ended) {
         const rec: ClosedAuction = {
@@ -142,6 +180,42 @@ export class AuctionStore {
     }
     if (closed.length) this.save();
     return closed;
+  }
+
+  /**
+   * A buyer can pay after the auction window closed, by which time the listing
+   * was already recorded as unsold. Flip those records to sold. Returns how many.
+   */
+  markLateSales(soldPriceByItemId: Map<string, number>, sinceMs: number): number {
+    let n = 0;
+    for (const h of this.state.history) {
+      if (h.sold || !h.itemId || h.closedAtMs < sinceMs) continue;
+      const price = soldPriceByItemId.get(h.itemId);
+      if (price === undefined) continue;
+      h.sold = true;
+      h.soldPrice = price;
+      n++;
+    }
+    if (n) this.save();
+    return n;
+  }
+
+  /** Copy the state file aside before a bulk rewrite. Returns the backup path (or null). */
+  backup(tag: string): string | null {
+    try {
+      if (!existsSync(this.file)) return null;
+      const dest = `${this.file}.${tag}.bak`;
+      copyFileSync(this.file, dest);
+      return dest;
+    } catch (err) {
+      log.error("auction_state_backup_failed", { error: err instanceof Error ? err.message : String(err) });
+      return null;
+    }
+  }
+
+  replaceHistory(history: ClosedAuction[]): void {
+    this.state.history = history;
+    this.save();
   }
 
   setMeta(patch: Partial<AuctionState["meta"]>): void {

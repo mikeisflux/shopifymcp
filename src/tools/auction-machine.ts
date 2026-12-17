@@ -61,10 +61,10 @@ export function registerAuctionMachineTools(server: McpServer, engine: AuctionEn
 
   server.registerTool(
     "ebay_auction_ingest_sales",
-    { title: "Ingest eBay sales now", description: "Pull recent sold orders from eBay, mark matching auctions sold, and reap closed auctions into history (feeds performance + adaptive floors).", inputSchema: { sinceDays: z.number().int().min(1).max(120).default(30) }, annotations: WRITE },
+    { title: "Ingest eBay sales now", description: "Pull recent sold orders from eBay, mark the auctions whose LISTING was bought as sold, and reap closed auctions into history (feeds performance + adaptive floors).", inputSchema: { sinceDays: z.number().int().min(1).max(120).default(30) }, annotations: WRITE },
     (async (args: { sinceDays: number }) => wrap("ebay_auction_ingest_sales", async () => {
       const r = await engine.ingestSales(args.sinceDays);
-      return { md: `Matched ${r.soldMatched} sold; closed ${r.closed.length} auctions.`, data: { soldMatched: r.soldMatched, closedCount: r.closed.length, closed: r.closed } };
+      return { md: `Matched ${r.soldMatched} sold; ${r.lateSales} late payment(s) recorded; closed ${r.closed.length} auctions.`, data: { soldMatched: r.soldMatched, lateSales: r.lateSales, closedCount: r.closed.length, closed: r.closed } };
     })()) as never,
   );
 
