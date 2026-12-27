@@ -176,6 +176,8 @@ export interface AuctionAutomationConfig {
   anthropicApiKey: string | undefined;
   /** When true, the engine applies its own adaptive floor changes; when false it only recommends. */
   autoApplyFloors: boolean;
+  /** Minimum start price for any cover whose store title says "Jeweled" (cover type JWL). */
+  jeweledFloor: number;
   /** Only auctions closed within this many days count toward performance and floor decisions. */
   perfWindowDays: number;
   /** Closed auctions needed AT the current floor before the engine will move that floor. */
@@ -337,6 +339,7 @@ export function loadConfig(): Config {
       return fallback;
     }
   };
+  const jeweledFloor = Number.parseFloat(optional("AUTO_AUCTION_JEWELED_FLOOR") ?? "75") || 75;
   const auction: AuctionAutomationConfig = {
     enabled: (optional("AUTO_AUCTION_ENABLED") ?? "false").toLowerCase() === "true",
     stateDir: optional("AUTO_AUCTION_STATE_DIR") ?? "/data",
@@ -352,8 +355,10 @@ export function loadConfig(): Config {
     // more to make than a paper print, so they carry their own cost-protecting
     // floors — the adaptive engine must never auto-drop them toward the paper
     // minimum (that sold metal prints at ~$5). Override with real costs via env.
-    initialFloors: parseFloors("AUTO_AUCTION_FLOORS", { RM: 20, GITD: 30, M: 20, F: 15, REG: 5, MP: 30, FP: 30, MTC: 15, P: 5 }),
-    hardMinFloors: parseFloors("AUTO_AUCTION_HARD_MIN_FLOORS", { RM: 10, GITD: 15, M: 10, F: 7, REG: 3, MP: 20, FP: 20, MTC: 10, P: 3 }),
+    // JWL = jeweled covers (matched by title): start and hard minimum are both the jeweled floor.
+    initialFloors: { ...parseFloors("AUTO_AUCTION_FLOORS", { RM: 20, GITD: 30, M: 20, F: 15, REG: 5, MP: 30, FP: 30, MTC: 15, P: 5 }), JWL: jeweledFloor },
+    hardMinFloors: { ...parseFloors("AUTO_AUCTION_HARD_MIN_FLOORS", { RM: 10, GITD: 15, M: 10, F: 7, REG: 3, MP: 20, FP: 20, MTC: 10, P: 3 }), JWL: jeweledFloor },
+    jeweledFloor,
     hardMaxFloor: Number.parseInt(optional("AUTO_AUCTION_HARD_MAX_FLOOR") ?? "250", 10) || 250,
     anthropicApiKey: optional("AUTO_AUCTION_ANTHROPIC_API_KEY") ?? optional("ANTHROPIC_API_KEY"),
     autoApplyFloors: (optional("AUTO_AUCTION_AUTO_APPLY_FLOORS") ?? "true").toLowerCase() === "true",

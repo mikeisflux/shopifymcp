@@ -37,10 +37,23 @@ export function coverTypeOf(sku: string): string {
   const suffix = (m?.[1] ?? "").toUpperCase();
   return suffix || "REG";
 }
+/** Cover type for jeweled covers. They carry an ordinary SKU suffix ("P1-17M", "G1-19"), so the SKU can't identify them. */
+export const JEWELED = "JWL";
+/** True when a store product/variant title marks the cover as jeweled ("Jeweled", "Jewelled"). */
+export function isJeweledTitle(...titles: Array<string | null | undefined>): boolean {
+  return titles.some((t) => /\bjewel+ed\b/i.test(t ?? ""));
+}
+/** "LTD to 25" / "Limited to 25" in a store title -> " LTD to 25" for the listing title, else "". */
+export function limitedNote(title: string): string {
+  const m = title.match(/\b(?:ltd|limited)\.?\s+to\s+(\d{1,4})\b/i);
+  return m ? ` LTD to ${m[1]}` : "";
+}
 const COVER_LABEL: Record<string, string> = {
   RM: "Raised Metal", GITD: "Glow in the Dark", M: "Metal", F: "Foil", REG: "Regular",
   // Physical art prints — spelled out in full (buyers don't know "MP"/"FP"/"MTC").
   MP: "Metal Art Print", FP: "Foil Art Print", MTC: "Metal Trading Card", P: "Art Print",
+  // Jeweled covers are identified by the product title, not the SKU suffix.
+  [JEWELED]: "Jeweled Metal",
 };
 export const coverLabel = (t: string): string => COVER_LABEL[t] ?? t;
 /** Cover types that are physical art prints (not comic books) — listed in the Art Prints category. */
@@ -118,7 +131,7 @@ const PRODUCTS_Q = /* GraphQL */ `
     collection(id: $id) {
       products(first: $first, after: $after) {
         pageInfo { hasNextPage endCursor }
-        nodes { title vendor tags featuredImage { url } variants(first: 1) { nodes { sku price } } }
+        nodes { title vendor tags featuredImage { url } variants(first: 1) { nodes { sku title price } } }
       }
     }
   }`;
@@ -274,7 +287,7 @@ export class AuctionEngine {
       // Cap paging per collection to keep a cycle bounded (80 × 100 = 8000, enough
       // for the ~4,716-item master collection; dedup across collections is cheap).
       for (let page = 0; page < 80; page++) {
-        const r: { data: { collection: { products: { pageInfo: { hasNextPage: boolean; endCursor: string | null }; nodes: Array<{ title: string; vendor: string | null; tags: string[]; featuredImage: { url: string } | null; variants: { nodes: Array<{ sku: string | null; price: string | null }> } }> } } | null } } =
+        const r: { data: { collection: { products: { pageInfo: { hasNextPage: boolean; endCursor: string | null }; nodes: Array<{ title: string; vendor: string | null; tags: string[]; featuredImage: { url: string } | null; variants: { nodes: Array<{ sku: string | null; title?: string | null; price: string | null }> } }> } } | null } } =
           await this.shopify.request(PRODUCTS_Q, { id: col.id, first: 100, after });
         const pc = r.data.collection;
         if (!pc) break;
@@ -285,7 +298,8 @@ export class AuctionEngine {
           if (!sku || !img || seen.has(sku)) continue;
           seen.add(sku);
           const artist = (p.tags ?? []).find((t) => /\s/.test(t) && !/-books$/i.test(t) && t.toLowerCase() !== "ebaylive") ?? "";
-          const ct = coverTypeOf(sku);
+          // A jeweled cover is its own type with its own (much higher) floor.
+          const ct = isJeweledTitle(p.title, v?.title) ? JEWELED : coverTypeOf(sku);
           if ((p.tags ?? []).some((t) => /-\d+-books$/i.test(t))) ownTagged.add(sku);
           out.push({ sku, title: p.title, series: deriveSeries(p.tags ?? [], col.title), vendor: p.vendor ?? "Divinity Comics", artist, imageUrl: cleanImage(img), coverType: ct, isPrint: colIsPrint || isPrintCover(ct) });
         }
@@ -313,7 +327,8 @@ export class AuctionEngine {
       const what = [printSize(c.title), label].filter(Boolean).join(" ");
       base = series ? `${series} ${what} - ${c.vendor}` : `${c.vendor} ${what} - Exclusive Cover Art`;
     } else {
-      base = series ? `${series} ${label} Variant - ${c.vendor}` : `${c.vendor} ${label} Variant Cover Comic Book`;
+      const ltd = c.coverType === JEWELED ? limitedNote(c.title) : "";
+      base = series ? `${series} ${label} Variant${ltd} - ${c.vendor}` : `${c.vendor} ${label} Variant${ltd} Cover Comic Book`;
     }
     const withArtist = c.artist ? `${base} (${c.artist}) [${s}]` : `${base} [${s}]`;
     if (withArtist.length <= 80) return withArtist;
@@ -381,15 +396,24 @@ export class AuctionEngine {
    * a sale still closes it immediately on the next ingest (the sale match is
    * time-independent), and an unsold one reaps when the approximate window ends.
    */
-  private offerToActive(sku: string, offer: RawOffer, now: number): ActiveAuction | null {
+  private offerToActive(sku: string, offer: RawOffer, now: number, coverType = coverTypeOf(sku)): ActiveAuction | null {
     if (offer.format && offer.format !== "AUCTION") return null;
     const status = offer.listing?.listingStatus;
     if (status && status !== "ACTIVE") return null;
     const offerId = offer.offerId ?? "";
     if (!offerId) return null;
-    const coverType = coverTypeOf(sku);
     const startPrice = Number(offer.pricingSummary?.auctionStartPrice?.value) || this.store.floor(coverType, this.config.auction.initialFloors[coverType] ?? 5);
     return { sku, itemId: offer.listing?.listingId ?? "", offerId, coverType, startPrice, listedAtMs: now, endsAtMs: now + this.config.auction.durationDays * DAY_MS };
+  }
+
+  /**
+   * Start price for a cover type: its current floor, never under its hard
+   * minimum. The clamp matters for jeweled covers, whose minimum is a fixed rule.
+   */
+  private startPriceFor(coverType: string): number {
+    const a = this.config.auction;
+    const floor = this.store.floor(coverType, a.initialFloors[coverType] ?? 5);
+    return Math.max(floor, a.hardMinFloors[coverType] ?? 0);
   }
 
   /** Phase 1/2: list a batch, best performers first, skipping SKUs already live. */
@@ -415,7 +439,7 @@ export class AuctionEngine {
     let relisted = 0;
     let skippedExistingOffer = 0;
     for (const c of candidates.slice(0, limit)) {
-      const startPrice = this.store.floor(c.coverType, this.config.auction.initialFloors[c.coverType] ?? 5);
+      const startPrice = this.startPriceFor(c.coverType);
       if (dryRun) { listed.push({ sku: c.sku, itemId: "(dry-run)", startPrice }); continue; }
       try {
         // Check eBay for an existing offer on this SKU.
@@ -427,7 +451,7 @@ export class AuctionEngine {
           if (off.listing?.listingStatus === "ACTIVE") {
             skippedExistingOffer++;
             if (!this.store.get().active[c.sku]) {
-              const a = this.offerToActive(c.sku, off, now);
+              const a = this.offerToActive(c.sku, off, now, c.coverType);
               if (a) { this.store.addActive(a); adopted++; }
             }
             continue;
@@ -478,7 +502,7 @@ export class AuctionEngine {
       try {
         const res = await this.ebay.request("GET", "/sell/inventory/v1/offer", { query: { sku: c.sku } }).catch(() => null);
         const offers = (res?.data as { offers?: RawOffer[] } | undefined)?.offers ?? [];
-        const a = offers.length ? this.offerToActive(c.sku, offers[0]!, now) : null;
+        const a = offers.length ? this.offerToActive(c.sku, offers[0]!, now, c.coverType) : null;
         if (a) { this.store.addActive(a); adopted++; } else noLiveOffer++;
         await sleep(80);
       } catch { failed++; }
